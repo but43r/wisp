@@ -13,6 +13,7 @@ const PAPER: u32 = 0x232428;
 pub enum View {
     #[default]
     Idle,
+    About,
     Busy,
     Ready(String, usize, String),
     Confirm(String),
@@ -39,10 +40,11 @@ pub enum Hit {
     Back,
     Folder,
     Move,
+    Project,
 }
 
 pub const PAGE: usize = 5;
-fn height(v: &View) -> i32 {
+pub fn height(v: &View) -> i32 {
     match v {
         View::Report(report, _) => 186 + 22 * report.risks.len().clamp(1, PAGE) as i32,
         _ => H,
@@ -78,6 +80,13 @@ pub fn hit(v: &View, x: i32, y: i32) -> Hit {
             _ => Hit::None,
         },
         View::SaveError(_) if y >= 119 => Hit::Back,
+        View::About if y >= 119 => {
+            if x < 200 {
+                Hit::Project
+            } else {
+                Hit::Back
+            }
+        }
         View::Ready(..) if (48..112).contains(&y) => Hit::Info,
         View::Ready(..) if (119..169).contains(&y) => match x {
             0..=94 => Hit::Again,
@@ -325,11 +334,11 @@ pub fn render(
             true,
             INK,
             if busy {
-                "Checking DOCX…"
+                "Checking file…"
             } else if drag && t > 0.5 {
                 "Release to clean"
             } else {
-                "Drop DOCX"
+                "Drop a file"
             },
         );
         if t > 0.36 {
@@ -343,7 +352,7 @@ pub fn render(
                 false,
                 faded,
                 if busy {
-                    "Verifying document parts"
+                    "Verifying file contents"
                 } else if drag {
                     "Remove file properties"
                 } else {
@@ -371,6 +380,15 @@ pub fn render(
     c.line(&[(339., 23.), (349., 33.)], GRAY, 1.55);
     c.line(&[(349., 23.), (339., 33.)], GRAY, 1.55);
     match v {
+        View::About => {
+            c.glyph(17., 12., 32.);
+            c.text(56., 27., 17., true, INK, "Wisp");
+            c.text(109., 27., 13., false, GRAY, env!("CARGO_PKG_VERSION"));
+            c.text(20., 66., 15., true, INK, "Local metadata removal");
+            c.text(20., 92., 14., false, GRAY, "DOCX, DOC, XLSX and XLS");
+            c.link(20., 142., "View on GitHub", Hit::Project);
+            c.button(250., 102., "Back", Hit::Back, false);
+        }
         View::Confirm(file) => {
             c.text(20., 27., 13., false, GRAY, file);
             c.text(20., 61., 19., true, INK, "Replace the original?");

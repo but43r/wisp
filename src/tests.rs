@@ -89,7 +89,7 @@ fn stale_or_locked() {
 fn invalid() {
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join("a.docx");
-    assert!(Job::load(t.path().join("old.doc"))
+    assert!(Job::load(t.path().join("other.txt"))
         .err()
         .unwrap()
         .contains("DOCX"));
@@ -151,6 +151,7 @@ fn render_preview() {
             "Wisp-replace.png",
         ),
         (View::Report(report, 0), "Wisp-report.png"),
+        (View::About, "Wisp-about.png"),
     ] {
         render(&fonts, 2., &view, "Ctrl + Alt + M", Hit::None, 0., false)
             .save_png(folder.join(path))
@@ -158,12 +159,18 @@ fn render_preview() {
     }
     let mut sheet = Pixmap::new(1664, 1116).unwrap();
     sheet.fill(Color::from_rgba8(223, 226, 229, 255));
-    let views=[
-    View::Idle,View::Idle,View::Idle,
-    View::Ready("Project brief.docx".into(),17,"Comments and tracked changes remain".into()),
-    View::Saved("Project brief - Wisp.docx".into(),false),
-    View::Error("Wisp needs a DOCX. For older DOC files, open Word and choose Save As → Word Document (*.docx).".into()),
-    View::Keys(String::new())
+    let views = [
+        View::Idle,
+        View::Idle,
+        View::Idle,
+        View::Ready(
+            "Project brief.docx".into(),
+            17,
+            "Comments and tracked changes remain".into(),
+        ),
+        View::Saved("Project brief - Wisp.docx".into(), false),
+        View::Error("Choose a DOCX, DOC, XLSX or XLS file.".into()),
+        View::Keys(String::new()),
     ];
     let origins = [
         (-165, -77),
@@ -255,4 +262,117 @@ fn shell_drop() {
         }
         OleUninitialize();
     }
+}
+
+#[test]
+fn excel_package_keeps_workbook_data() {
+    let t = tempfile::tempdir().unwrap();
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, xml) in [
+        (
+            "[Content_Types].xml",
+            r#"<Types><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships><Relationship Type="test/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Private" state="hidden"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            "<worksheet><sheetData><row><c><f>A1*2</f></c></row></sheetData></worksheet>",
+        ),
+        ("xl/comments1.xml", "<comments/>"),
+        (
+            "docProps/core.xml",
+            r#"<coreProperties xmlns="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"><title>Project</title></coreProperties>"#,
+        ),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(xml.as_bytes()).unwrap();
+    }
+    let path = t.path().join("Book.XLSX");
+    fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+    let j = Job::load(path.clone()).unwrap();
+    assert_eq!(j.report.counts, [1, 0, 0]);
+    assert!(j.report.risks.contains("Hidden sheets"));
+    assert!(j.report.risks.contains("Comments or comment data"));
+    assert!(j.save(Some(&t.path().join("wrong.docx"))).is_err());
+    j.save(None).unwrap();
+    assert_eq!(Job::load(path).unwrap().report.total(), 0);
+}
+
+fn compound_fixture(path: &Path, streams: &[(&str, &[u8])]) {
+    let mut file = cfb::create(path).unwrap();
+    for &(name, bytes) in streams {
+        file.create_stream(name).unwrap().write_all(bytes).unwrap();
+    }
+    let mut props = [0u8; 80];
+    props[..2].copy_from_slice(&[0xfe, 0xff]);
+    props[24] = 1;
+    props[44] = 48;
+    props[48] = 32;
+    props[52] = 1;
+    props[56] = 4;
+    props[60] = 16;
+    props[64] = 30;
+    props[68] = 8;
+    props[72..79].copy_from_slice(b"Private");
+    file.create_stream("\u{5}SummaryInformation")
+        .unwrap()
+        .write_all(&props)
+        .unwrap();
+    file.flush().unwrap();
+}
+
+#[test]
+fn legacy_properties_are_removed_without_stream_changes() {
+    let t = tempfile::tempdir().unwrap();
+    let mut word = [0u8; 32];
+    word[..4].copy_from_slice(&[0xec, 0xa5, 0xc1, 0]);
+    let xls = [
+        9, 8, 4, 0, 0, 6, 5, 0, 0x85, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0,
+    ];
+    let doc = t.path().join("test.doc");
+    let book = t.path().join("test.xls");
+    compound_fixture(&doc, &[("WordDocument", &word), ("0Table", b"text")]);
+    compound_fixture(&book, &[("Workbook", &xls)]);
+    for path in [doc, book] {
+        let job = Job::load(path.clone()).unwrap();
+        assert_eq!(job.report.total(), 1);
+        job.save(None).unwrap();
+        assert!(!fs::read(&path).unwrap().windows(7).any(|s| s == b"Private"));
+        assert_eq!(Job::load(path).unwrap().report.total(), 0);
+    }
+}
+
+#[test]
+fn legacy_rejects_encryption_and_macros() {
+    let t = tempfile::tempdir().unwrap();
+    let mut word = [0u8; 32];
+    word[..4].copy_from_slice(&[0xec, 0xa5, 0xc1, 0]);
+    word[11] = 1;
+    let p = t.path().join("protected.doc");
+    compound_fixture(&p, &[("WordDocument", &word), ("0Table", b"data")]);
+    assert!(Job::load(p).is_err());
+    let p = t.path().join("protected.xls");
+    compound_fixture(
+        &p,
+        &[("Workbook", &[9, 8, 4, 0, 0, 6, 5, 0, 0x2f, 0, 0, 0])],
+    );
+    assert!(Job::load(p).is_err());
+    word[11] = 0;
+    let p = t.path().join("macro.doc");
+    compound_fixture(
+        &p,
+        &[
+            ("WordDocument", &word),
+            ("0Table", b"data"),
+            ("Macros", b""),
+        ],
+    );
+    assert!(Job::load(p).is_err());
 }

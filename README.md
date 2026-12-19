@@ -1,49 +1,45 @@
 # Wisp
 
-Wisp is a Windows tray app that removes metadata from Word documents. It processes DOCX files locally and works without Microsoft Word.
+Remove metadata from Word and Excel files on Windows. Wisp runs in the system tray and works offline without Microsoft Office.
 
-## Clean a document
+[Download Wisp for Windows x64](https://github.com/but43r/wisp/releases/latest)
 
-Run `Wisp.exe` and press **Ctrl+Alt+M**. Drop a DOCX onto the capsule or click it to browse. Open **Report** to see what Wisp removed and what still needs review.
+Choose the installer for a Start menu shortcut and removal through Windows Settings. For a portable copy, download `Wisp.exe`. Quit Wisp from the tray before installing or updating.
 
-Choose **Save a copy** to keep the original. Wisp suggests a name such as `Project brief - Wisp.docx` and asks for a different name if the file already exists.
+## Use
 
-To overwrite the file, close it in Word, choose **Replace original**, then click **Replace**. Wisp keeps no backup. Pressing Enter or Esc at the confirmation cancels the replacement.
+1. Press **Ctrl+Alt+M** or click the tray icon.
+2. Drop a file onto the capsule or click it to browse.
+3. Open **Report** to review the results, then choose **Save a copy**.
 
-Press **Esc** to hide the capsule. Right-click the tray icon to change the shortcut or quit.
+**Replace original** asks for confirmation and keeps no backup. Enter and Esc cancel the replacement.
 
-## What Wisp removes
+Drag the capsule to move it. Wisp remembers its position. Right-click the tray icon to change the shortcut, turn on **Start with Windows** or quit. Startup is off by default.
 
-Wisp clears three sets of document properties.
+## What gets removed
 
-| Part | Examples |
+| Format | Properties |
 | --- | --- |
-| `docProps/core.xml` | Author, last editor, title, creation and modification dates |
-| `docProps/app.xml` | Company, manager, template, editing time |
-| `docProps/custom.xml` | Custom names and values |
+| DOCX, XLSX | Core, extended and custom properties in `docProps` |
+| DOC, XLS | Summary and document summary streams, including custom properties, in Office 97-2003 files |
 
-Wisp rebuilds the archive, resets ZIP timestamps and discards ZIP comments and extra fields. It verifies that every other unpacked part matches the original byte for byte. Before replacing a file, Wisp checks the temporary copy on disk and makes sure the original has not changed since it was opened.
+Wisp checks that the other unpacked parts or streams match the original byte for byte. It verifies the saved file before replacing the original.
 
-**Comments and tracked changes can still identify people.** Wisp flags them in the report and leaves them intact. Check the text, headers, images and attachments before sharing. Saving the file in Word again can add author information back.
+**Check the contents before sharing.** Comments, tracked changes, hidden sheets and embedded files can still identify people. Checks are limited in DOC and XLS. Excel's binary workbook stream can retain a user name. Saving again in Office can restore metadata.
 
-## Supported files
+The file limit is 64 MiB. Wisp rejects detected encryption, macros and digital signatures.
 
-Use an unencrypted DOCX with UTF-8 XML. For an older `.doc` file, choose **Save As** in Word and select **Word Document (*.docx)**. Wisp rejects detected macros and digital signatures.
+## Build
 
-Files are limited to 64 MiB on disk, 192 MiB unpacked and 4,096 archive entries. Each XML part can contain up to 32 MiB and 800,000 nodes.
-
-## Build on Windows
-
-Use stable Rust on Windows 10 or 11 x64. The MSVC toolchain needs the Visual Studio C++ Build Tools and Windows SDK. For GNU, put MinGW-w64 binutils (`as`, `dlltool` and `windres`) on `PATH`.
+Use stable Rust on Windows x64 with the Visual Studio C++ Build Tools and Windows SDK. The GNU toolchain also works with MinGW-w64 binutils on `PATH`.
 
 ```powershell
 cargo build --release --locked
 cargo test --locked
 ```
 
-The executable is `target\release\Wisp.exe`. Tests create their own documents. To run the two additional tests that write sample files and render the interface, use an empty directory.
+The app is built at `target\release\Wisp.exe`. To build both downloads in `dist`, install Inno Setup 7 and run the following command with `ISCC.exe` on `PATH`.
 
 ```powershell
-$env:WISP_TEST_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid()))).FullName
-cargo test --locked -- --include-ignored
+.\installer\build.ps1
 ```

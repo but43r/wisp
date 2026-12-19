@@ -28,7 +28,7 @@ fn resource(buf: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
         word(buf, x)
     }
     buf.extend(data);
-    while buf.len() % 4 != 0 {
+    while !buf.len().is_multiple_of(4) {
         buf.push(0)
     }
 }
@@ -45,7 +45,7 @@ fn block(key: &str, value: &[u8], text: bool, children: &[Vec<u8>]) -> Vec<u8> {
     word(&mut b, text as u16);
     b.extend(utf16(key));
     for bytes in std::iter::once(value).chain(children.iter().map(Vec::as_slice)) {
-        while b.len() % 4 != 0 {
+        while !b.len().is_multiple_of(4) {
             b.push(0)
         }
         b.extend(bytes)
@@ -57,7 +57,7 @@ fn block(key: &str, value: &[u8], text: bool, children: &[Vec<u8>]) -> Vec<u8> {
 fn version() -> Vec<u8> {
     let v = env!("CARGO_PKG_VERSION");
     let fields = [
-        ("FileDescription", "Wisp DOCX metadata cleaner"),
+        ("FileDescription", "Wisp Office metadata cleaner"),
         ("ProductName", "Wisp"),
         ("OriginalFilename", "Wisp.exe"),
         ("ProductVersion", v),
@@ -97,16 +97,25 @@ fn main() {
     for x in [0, 1, dims.len() as u16] {
         word(&mut group, x)
     }
+    let mut ico = group.clone();
+    let mut images = Vec::new();
     for (i, n) in dims.into_iter().enumerate() {
         let data = mark::mark(n).encode_png().unwrap();
         let id = 10 + i as u16;
         resource(&mut res, 3, id, &data);
-        group.extend([n as u8, n as u8, 0, 0]);
-        word(&mut group, 1);
-        word(&mut group, 32);
-        dword(&mut group, data.len() as u32);
+        for header in [&mut group, &mut ico] {
+            header.extend([n as u8, n as u8, 0, 0]);
+            word(header, 1);
+            word(header, 32);
+            dword(header, data.len() as u32);
+        }
+        dword(&mut ico, (6 + 16 * dims.len() + images.len()) as u32);
+        images.extend(data);
         word(&mut group, id)
     }
+    ico.extend(images);
+    fs::write(out.join("Wisp.ico"), ico).unwrap();
+    mark::mark(128).save_png(out.join("Wisp.png")).unwrap();
     resource(&mut res, 14, 1, &group);
     resource(&mut res, 16, 1, &version());
     let path = out.join("wisp.res");

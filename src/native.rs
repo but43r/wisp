@@ -1,4 +1,3 @@
-use crate::ui::{H, M, W};
 use std::{
     ffi::{OsStr, OsString},
     mem::{size_of, zeroed},
@@ -9,10 +8,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    UI::{
-        Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
-        WindowsAndMessaging::*,
-    },
+    UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 pub fn wide(t: impl AsRef<OsStr>) -> Vec<u16> {
@@ -30,12 +26,20 @@ pub unsafe fn pick(h: HWND, p: Option<&Path>) -> Option<PathBuf> {
     let mut buf = vec![0u16; 32768];
     let mut dir = vec![0u16];
     let mut o: OPENFILENAMEW = zeroed();
-    let filter = wide("Word document (*.docx)\0*.docx\0\0");
-    let ext = wide("docx");
+    let suffix = p
+        .and_then(Path::extension)
+        .and_then(OsStr::to_str)
+        .unwrap_or("docx");
+    let filter = if p.is_some() {
+        wide(format!("Office file (*.{suffix})\0*.{suffix}\0\0"))
+    } else {
+        wide("Word and Excel files\0*.docx;*.doc;*.xlsx;*.xls\0Word documents\0*.docx;*.doc\0Excel workbooks\0*.xlsx;*.xls\0\0")
+    };
+    let ext = wide(suffix);
     let title = wide(if p.is_some() {
         "Save cleaned copy"
     } else {
-        "Choose a Word document"
+        "Choose a Word or Excel file"
     });
     o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     o.hwndOwner = h;
@@ -47,7 +51,7 @@ pub unsafe fn pick(h: HWND, p: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = p {
         dir = wide(path.parent()?);
         let mut name = path.file_stem()?.to_os_string();
-        name.push(" - Wisp.docx");
+        name.push(format!(" - Wisp.{suffix}"));
         let name = wide(name);
         if name.len() < buf.len() {
             buf[..name.len()].copy_from_slice(&name)
@@ -87,7 +91,7 @@ pub unsafe fn tray(h: HWND, cmd: u32, keys: &str) -> bool {
         GetSystemMetrics(SM_CYSMICON),
         LR_SHARED,
     );
-    let tip = wide(format!("Wisp  •  {keys}\nRemove DOCX metadata"));
+    let tip = wide(format!("Wisp  •  {keys}\nRemove Office metadata"));
     n.szTip[..tip.len()].copy_from_slice(&tip);
     Shell_NotifyIconW(cmd, &n) != 0
 }
@@ -100,7 +104,14 @@ pub unsafe fn menu(h: HWND, visible: bool) -> i32 {
         wide(if visible { "Hide Wisp" } else { "Show Wisp" }).as_ptr(),
     );
     AppendMenuW(m, MF_STRING, 2, wide("Keyboard shortcut…").as_ptr());
+    let check = if crate::startup::enabled() {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+    AppendMenuW(m, MF_STRING | check, 4, wide("Start with Windows").as_ptr());
     AppendMenuW(m, MF_SEPARATOR, 0, null());
+    AppendMenuW(m, MF_STRING, 5, wide("About Wisp").as_ptr());
     AppendMenuW(m, MF_STRING, 3, wide("Quit Wisp").as_ptr());
     let mut pt = zeroed();
     GetCursorPos(&mut pt);
@@ -109,33 +120,6 @@ pub unsafe fn menu(h: HWND, visible: bool) -> i32 {
     PostMessageW(h, WM_NULL, 0, 0);
     DestroyMenu(m);
     id
-}
-pub unsafe fn center(h: HWND) -> f32 {
-    let mut pt = zeroed();
-    GetCursorPos(&mut pt);
-    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    let mut info: MONITORINFO = zeroed();
-    info.cbSize = size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(mon, &mut info);
-    let a = info.rcWork;
-    let (mut x, mut y) = (96, 96);
-    GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-    let s = (x as f32 / 96.)
-        .min((a.right - a.left) as f32 / (W + 2 * M) as f32)
-        .min((a.bottom - a.top) as f32 / (H + 2 * M) as f32)
-        .clamp(0.75, 4.);
-    let w = ((W + 2 * M) as f32 * s).round() as i32;
-    let ht = ((H + 2 * M) as f32 * s).round() as i32;
-    SetWindowPos(
-        h,
-        HWND_TOPMOST,
-        (a.left + a.right - w) / 2,
-        a.top + (a.bottom - a.top - ht) / 3,
-        w,
-        ht,
-        SWP_NOACTIVATE,
-    );
-    s
 }
 pub unsafe fn display(h: HWND, map: &tiny_skia::Pixmap, alpha: u8) {
     let (w, ht) = (map.width() as i32, map.height() as i32);
@@ -151,7 +135,12 @@ pub unsafe fn display(h: HWND, map: &tiny_skia::Pixmap, alpha: u8) {
     if !bmp.is_null() {
         let old = SelectObject(dc, bmp);
         let dest = std::slice::from_raw_parts_mut(data as *mut u8, map.data().len());
-        for (d, p) in dest.chunks_exact_mut(4).zip(map.data().chunks_exact(4)) {
+        for (d, p) in dest
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(map.data().as_chunks::<4>().0)
+        {
             d.copy_from_slice(&[p[2], p[1], p[0], p[3]])
         }
         UpdateLayeredWindow(

@@ -3,6 +3,8 @@ mod clean;
 mod drop_target;
 mod mark;
 mod native;
+mod position;
+mod startup;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -35,13 +37,14 @@ enum Event {
     Toggle,
     Menu,
     Hide,
-    Mouse(i32, i32, bool),
+    Mouse(i32, i32, u32),
+    CaptureLost,
     Key(Keys),
     Tick,
     RestoreTray,
 }
 thread_local! {
- static EVENTS:RefCell<VecDeque<Event>>=RefCell::new(VecDeque::new());
+ static EVENTS:RefCell<VecDeque<Event>>=const { RefCell::new(VecDeque::new()) };
  static EXPLORER:u32=unsafe{RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())};
 }
 fn send(e: Event) {
@@ -69,11 +72,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
                 send(Event::Key(Keys::current(w as u32)))
             }
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN => send(Event::Mouse(
-            l as i16 as i32,
-            (l >> 16) as i16 as i32,
-            m == WM_LBUTTONDOWN,
-        )),
+        WM_CAPTURECHANGED => send(Event::CaptureLost),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            send(Event::Mouse(l as i16 as i32, (l >> 16) as i16 as i32, m))
+        }
         WM_TIMER => send(Event::Tick),
         x if x == WM_APP + 1 => match l as u32 {
             WM_LBUTTONUP => send(Event::Toggle),
@@ -104,6 +106,8 @@ struct App {
     hover: Hit,
     scale: f32,
     drag: bool,
+    press: Option<position::Press>,
+    anchor: Option<position::Anchor>,
     expansion: f32,
     tx: mpsc::Sender<Done>,
     rx: mpsc::Receiver<Done>,
@@ -132,7 +136,18 @@ impl App {
         ));
         unsafe { display(self.h, self.pix.as_ref().unwrap(), self.alpha) }
     }
+    fn cancel_press(&mut self) {
+        if self.press.take().is_some() {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+    }
     fn set(&mut self, v: View) {
+        self.cancel_press();
+        if self.visible {
+            self.scale = unsafe { position::place(self.h, self.anchor, &v).1 };
+        }
         self.view = v;
         self.drag = false;
         self.expansion = 0.;
@@ -140,13 +155,16 @@ impl App {
         self.paint()
     }
     unsafe fn show(&mut self, yes: bool) {
+        self.cancel_press();
         self.visible = yes;
         self.drag = false;
         self.expansion = 0.;
         self.hover = Hit::None;
         SetTimer(self.h, 1, 16, None);
         if yes {
-            self.scale = center(self.h);
+            let (pos, scale) = position::place(self.h, self.anchor, &self.view);
+            self.scale = scale;
+            self.anchor = Some(pos);
             self.alpha = 36;
             self.paint();
             ShowWindow(self.h, SW_SHOW);
@@ -162,7 +180,7 @@ impl App {
         if !self.visible {
             self.show(true)
         }
-        if !matches!(self.view, View::Busy | View::Keys(_)) {
+        if !matches!(self.view, View::Busy | View::Keys(_) | View::About) {
             self.prior = Some(self.view.clone());
             self.set(View::Keys(String::new()))
         }
@@ -216,7 +234,7 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let r = std::panic::catch_unwind(|| Job::load(path))
-                .unwrap_or_else(|_| Err("Could not read the DOCX structure.".into()));
+                .unwrap_or_else(|_| Err("Could not read the file structure.".into()));
             let _ = tx.send(Done::Ready(r));
         });
     }
@@ -229,6 +247,11 @@ impl App {
             (true, true) => "Comments and tracked changes remain",
             (true, false) => "Comment data remains",
             (false, true) => "Tracked changes remain",
+            _ if risks.contains("Review comments, revisions and author data") => {
+                "Review comments and revisions in Word"
+            }
+            _ if risks.contains("Hidden sheets") => "Hidden sheets remain",
+            _ if risks.len() == 1 => risks.first().copied().unwrap_or_default(),
             _ if !risks.is_empty() => "Other data remains in the file",
             _ => "",
         };
@@ -293,9 +316,16 @@ impl App {
         let h = self.h;
         match hit {
             Hit::Hide => self.show(false),
-            Hit::Move => {
-                ReleaseCapture();
-                SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+            Hit::Project => {
+                ShellExecuteW(
+                    h,
+                    wide("open").as_ptr(),
+                    wide("https://github.com/but43r/wisp").as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+                self.show(false);
             }
             Hit::Back => self.back(),
             Hit::Open => {
@@ -371,6 +401,26 @@ impl App {
             Event::Menu => match menu(self.h, self.visible) {
                 1 => self.show(!self.visible),
                 2 => self.keys(),
+                4 => {
+                    if startup::toggle().is_err() {
+                        message(
+                            self.h,
+                            "Could not change Windows startup for this account.",
+                            MB_ICONWARNING,
+                        );
+                    }
+                }
+                5 => {
+                    if self.view != View::Busy {
+                        if !self.visible {
+                            self.show(true)
+                        }
+                        if !matches!(self.view, View::About | View::Keys(_)) {
+                            self.prior = Some(self.view.clone());
+                            self.set(View::About);
+                        }
+                    }
+                }
                 3 => {
                     if self.view != View::Busy {
                         return false;
@@ -388,7 +438,11 @@ impl App {
             Event::Key(Keys(_, 27)) => {
                 if matches!(
                     self.view,
-                    View::Keys(_) | View::Confirm(_) | View::Report(..) | View::SaveError(_)
+                    View::About
+                        | View::Keys(_)
+                        | View::Confirm(_)
+                        | View::Report(..)
+                        | View::SaveError(_)
                 ) {
                     self.back()
                 } else {
@@ -401,6 +455,7 @@ impl App {
                 View::Ready(..) => Hit::Copy,
                 View::Confirm(_) | View::Report(..) | View::SaveError(_) => Hit::Back,
                 View::Saved(..) => Hit::Again,
+                View::About => Hit::Back,
                 _ => Hit::None,
             }),
             Event::Key(_) => {}
@@ -419,7 +474,7 @@ impl App {
             Event::Multiple => {
                 if self.view != View::Busy {
                     self.job = None;
-                    self.set(View::Error("Drop one DOCX file at a time.".into()))
+                    self.set(View::Error("Drop one file at a time.".into()))
                 }
             }
             Event::Leave => {
@@ -427,7 +482,35 @@ impl App {
                 self.paint();
                 SetTimer(self.h, 1, 16, None);
             }
-            Event::Mouse(x, y, click) => {
+            Event::CaptureLost => self.press = None,
+            Event::Mouse(x, y, kind) => {
+                if kind == WM_LBUTTONUP {
+                    if let Some(press) = self.press.take() {
+                        ReleaseCapture();
+                        if let Some(destination) = press.destination(self.h) {
+                            let (point, scale) =
+                                position::place(self.h, Some(destination), &self.view);
+                            self.anchor = Some(point);
+                            self.scale = scale;
+                            self.paint();
+                            if point.store().is_err() {
+                                message(
+                                    self.h,
+                                    "The position will be kept until you quit Wisp.",
+                                    MB_ICONWARNING,
+                                );
+                            }
+                        } else if press.browse {
+                            self.act(Hit::Open);
+                        }
+                    }
+                    return true;
+                }
+                if let Some(press) = &mut self.press {
+                    press.update(self.h, x, y);
+                    SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                    return true;
+                }
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -450,8 +533,13 @@ impl App {
                     SetTimer(self.h, 1, 16, None);
                     self.paint()
                 }
-                if click {
-                    self.act(hit)
+                if kind == WM_LBUTTONDOWN {
+                    if self.view == View::Idle || hit == Hit::Move {
+                        SetCapture(self.h);
+                        self.press = Some(position::Press::new(x, y, self.view == View::Idle));
+                    } else {
+                        self.act(hit)
+                    }
                 }
             }
         }
@@ -470,7 +558,9 @@ fn main() {
         let class = wide("Wisp.Docx.Local.1");
         let prev = FindWindowW(class.as_ptr(), null());
         if !prev.is_null() {
-            PostMessageW(prev, WM_APP + 2, 0, 0);
+            if !std::env::args_os().any(|a| a == "--startup") {
+                PostMessageW(prev, WM_APP + 2, 0, 0);
+            }
             return;
         }
         let Some(fonts) = ui::Fonts::load() else {
@@ -536,6 +626,8 @@ fn main() {
             hover: Hit::None,
             alpha: 0,
             drag: false,
+            press: None,
+            anchor: position::Anchor::load(),
             expansion: 0.,
             tx,
             rx,
