@@ -1,0 +1,14 @@
+/target/
+/dist/
+/work/
+*.exe
+*.pdb
+*.doc
+*.docx
+*.docm
+*.tmp
+.env*
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini
